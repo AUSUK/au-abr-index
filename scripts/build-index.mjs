@@ -250,6 +250,10 @@ async function downloadFile(url, destPath) {
 async function processZipArchive(zipPath, abnOut, nameOut, state) {
   console.log(`Streaming XML entries from ${path.basename(zipPath)} ...`);
   const child = spawn("unzip", ["-p", zipPath], { stdio: ["ignore", "pipe", "pipe"] });
+  const closePromise = new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
   let stderr = "";
   child.stderr.on("data", (chunk) => {
     stderr += chunk.toString("utf8");
@@ -331,7 +335,7 @@ async function processZipArchive(zipPath, abnOut, nameOut, state) {
     }
   }
 
-  const exitCode = await new Promise((resolve) => child.on("close", resolve));
+  const exitCode = await closePromise;
   if (exitCode !== 0) {
     throw new Error(`unzip -p failed (code ${exitCode}): ${stderr}`);
   }
