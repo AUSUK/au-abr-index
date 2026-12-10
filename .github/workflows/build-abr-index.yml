@@ -1,0 +1,92 @@
+name: Weekly ABR Bulk Index Build
+
+on:
+  schedule:
+    # ABR updates weekly (usually Tue/Wed AEST). Run every Thursday 04:00 UTC (14:00 AEST).
+    - cron: "0 4 * * 4"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force rebuild even if data.gov.au metadata_modified is unchanged"
+        required: false
+        default: "false"
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: abr-bulk-index-build
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build range-indexed ABR dataset from data.gov.au
+        env:
+          ABR_RELEASE_REPO: ${{ github.repository }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild == 'true' && 'true' || 'false' }}
+        run: node scripts/build-index.mjs
+
+      - name: Verify integrity and landmark ABN lookups
+        run: node scripts/verify-index.mjs
+
+      - name: Publish immutable weekly release and update latest pointer
+        if: ${{ hashFiles('dist/SKIP_RELEASE') == '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG=$(node -e "console.log(JSON.parse(require('fs').readFileSync('dist/manifest.json','utf8')).releaseTag)")
+          DATE=$(node -e "console.log(JSON.parse(require('fs').readFileSync('dist/manifest.json','utf8')).extractDate)")
+          TOTAL=$(node -e "console.log(JSON.parse(require('fs').readFileSync('dist/manifest.json','utf8')).totalAbnRecords.toLocaleString())")
+          ACTIVE=$(node -e "console.log(JSON.parse(require('fs').readFileSync('dist/manifest.json','utf8')).activeAbnRecords.toLocaleString())")
+          GST=$(node -e "console.log(JSON.parse(require('fs').readFileSync('dist/manifest.json','utf8')).gstRegisteredRecords.toLocaleString())")
+
+          NOTES="Official Australian Business Register (ABR) Bulk Extract index as of ${DATE} (CC BY 3.0 AU). Total ABNs: ${TOTAL}, Active: ${ACTIVE}, GST Registered: ${GST}."
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/manifest.json \
+              dist/abr-abn.v1.idx.gz \
+              dist/abr-abn.v1.dat \
+              dist/abr-name.v1.idx.gz \
+              dist/abr-name.v1.dat \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/manifest.json \
+              dist/abr-abn.v1.idx.gz \
+              dist/abr-abn.v1.dat \
+              dist/abr-name.v1.idx.gz \
+              dist/abr-name.v1.dat \
+              --title "ABR Bulk Index ${DATE}" \
+              --notes "$NOTES"
+          fi
+
+          # Atomically update the 'latest' pointer release with manifest.json (and mirror files as fallback)
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "ABR Bulk Index Latest (${DATE})" --notes "$NOTES"
+            gh release upload latest dist/manifest.json --clobber
+          else
+            gh release create latest dist/manifest.json \
+              --title "ABR Bulk Index Latest (${DATE})" \
+              --notes "$NOTES"
+          fi
+
+          # Prune old versioned releases beyond the 3 most recent (keeps zero-downtime overlap)
+          OLD_TAGS=$(gh release list --limit 20 --json tagName -q '.[].tagName' | grep '^v20' | sort -r | tail -n +4 || true)
+          for OLD in $OLD_TAGS; do
+            echo "Pruning old release $OLD..."
+            gh release delete "$OLD" --yes --cleanup-tag || true
+          done

@@ -1,0 +1,8 @@
+tmp/
+dist/
+node_modules/
+*.zip
+*.xml
+*.tsv
+*.dat
+*.idx.gz
